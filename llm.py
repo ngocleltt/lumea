@@ -46,7 +46,9 @@ def ask(prompt: str, system: str = "") -> str:
 
     if not response.ok:
         raise RuntimeError(
-            f"Ошибка OpenRouter: HTTP {response.status_code}"
+            f"Ошибка OpenRouter: HTTP {response.status_code}\n"
+            f"Подробности: {response.text}\n"
+            f"Retry-After: {response.headers.get('Retry-After', 'N/A')}"
         )
 
     data = response.json()
