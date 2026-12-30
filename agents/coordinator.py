@@ -1,72 +1,175 @@
+
 import json
 
 from llm import ask
 from memory import SessionMemory
 from agents.analyst import AnalystAgent
+from agents.vision import VisionAgent
 
 
 class CoordinatorAgent:
-    """Агент координации на основе LLM."""
-
     def __init__(self):
         self.name = "Coordinator"
         self.analyst = AnalystAgent()
+        self.vision = VisionAgent()
         self.memory = SessionMemory()
         self.trace = []
 
     def choose_task(self, question: str) -> str:
-        """Выбор задачи с помощью языковой модели."""
+        context = self.memory.get_context()
 
         system = """
 Ты агент-координатор системы LUMÉA.
-Определи тип запроса пользователя.
 
-Допустимые задачи:
+Определи тип задачи пользователя.
+
+Если доступно изображение:
+ocr — распознавание текста;
+description — описание изображения;
+vqa — ответ на конкретный вопрос об изображении.
+
+Если доступен только текст:
 room_number — определение номера кабинета;
 working_hours — определение часов работы;
-general — общее описание данных.
+general — общее описание текстовых данных.
+
+Если пользователь задаёт уточняющий вопрос
+об изображении, выбери vqa.
 
 Верни только одно название задачи.
 Не добавляй пояснений.
 """
 
-        prompt = json.dumps({
-            "question": question,
-            "context": self.memory.get_context()
-        }, ensure_ascii=False)
+        prompt = json.dumps(
+            {
+                "question": question,
+                "image_available": bool(
+                    context.get("image_path")
+                ),
+                "text_available": bool(
+                    context.get("ocr_text")
+                ),
+                "context": {
+                    key: value
+                    for key, value in context.items()
+                    if key != "image_path"
+                }
+            },
+            ensure_ascii=False
+        )
 
         task = ask(prompt, system).strip().lower()
 
-        if task not in {
+        visual_tasks = {"ocr", "description", "vqa"}
+
+        text_tasks = {
             "room_number",
             "working_hours",
             "general"
-        }:
-            task = "general"
+        }
 
-        return task
+        if context.get("image_path"):
+            return task if task in visual_tasks else "vqa"
+
+        if context.get("ocr_text"):
+            return task if task in text_tasks else "general"
+
+        if task in visual_tasks:
+            return task
+
+        return task if task in text_tasks else "general"
 
     def process(
         self,
         question: str,
-        ocr_text: str = ""
+        ocr_text: str = "",
+        image_path=None
     ) -> str:
-        """Обработка запроса пользователя."""
-
         self.trace = []
 
-        # Обновление контекста при поступлении новых данных
-        if ocr_text.strip():
+        if image_path:
+            self.memory.clear()
+            self.memory.remember(
+                "image_path",
+                str(image_path)
+            )
+
+        elif ocr_text.strip():
             self.memory.clear()
             self.memory.remember("ocr_text", ocr_text)
 
-        # Выбор задачи с помощью LLM
         task = self.choose_task(question)
 
-        # Получение данных из памяти
+        if task in {"ocr", "description", "vqa"}:
+            answer = self.process_vision(question, task)
+        else:
+            answer = self.process_text(question, task)
+
+        self.memory.add_turn(question, answer)
+
+        return answer
+
+    def process_vision(
+        self,
+        question: str,
+        task: str
+    ) -> str:
+        message = {
+            "sender": self.name,
+            "receiver": "Vision",
+            "task": task,
+            "question": question,
+            "image_path": self.memory.recall("image_path")
+        }
+
+        self.trace.append(message)
+
+        result = self.vision.process(message)
+
+        self.trace.append(result)
+
+        if result["action"] == "REQUEST_IMAGE":
+            return (
+                "Пожалуйста, загрузите изображение "
+                "или сделайте фотографию."
+            )
+
+        if result["action"] == "TOOL_ERROR":
+            return (
+                "Не удалось проанализировать изображение. "
+                "Попробуйте ещё раз или предоставьте текст."
+            )
+
+        if result["action"] == "ANALYZE_RESULT":
+            visual_result = result["facts"]["visual_result"]
+
+            self.memory.remember(
+                "visual_result",
+                visual_result
+            )
+
+            self.memory.remember(
+                "visual_verified",
+                False
+            )
+
+            if task == "ocr":
+                self.memory.remember(
+                    "recognized_text",
+                    visual_result
+                )
+
+            return visual_result
+
+        return "Не удалось обработать изображение."
+
+    def process_text(
+        self,
+        question: str,
+        task: str
+    ) -> str:
         current_text = self.memory.recall("ocr_text", "")
 
-        # Сообщение агенту Analyst
         message = {
             "sender": self.name,
             "receiver": "Analyst",
@@ -76,65 +179,71 @@ general — общее описание данных.
 
         self.trace.append(message)
 
-        # Получение результата анализа
         result = self.analyst.process(message)
+
         self.trace.append(result)
 
-        # Выбор следующего действия
         if result["action"] == "ANSWER":
-
             for key, value in result["facts"].items():
                 if value is not None:
                     self.memory.remember(key, value)
 
             system = """
-Ты LUMÉA — ассистент для людей
-с нарушениями зрения.
+Ты LUMÉA — интеллектуальный ассистент
+для людей с нарушениями зрения.
 
-Ответь на вопрос пользователя кратко,
-понятно и на русском языке.
-
-Используй только подтверждённые факты.
+Ответь кратко, понятно и на русском языке.
+Используй только предоставленные факты.
 Не выдумывай отсутствующие сведения.
 Не давай указаний о безопасности движения.
 """
 
-            prompt = json.dumps({
-                "question": question,
-                "facts": result["facts"]
-            }, ensure_ascii=False)
+            prompt = json.dumps(
+                {
+                    "question": question,
+                    "facts": result["facts"]
+                },
+                ensure_ascii=False
+            )
 
-            answer = ask(prompt, system)
+            return ask(prompt, system)
 
-        elif result["action"] == "CLARIFY":
-            answer = (
+        if result["action"] == "CLARIFY":
+            return (
                 "Некоторые символы распознаны неясно. "
                 "Пожалуйста, предоставьте более чёткие данные."
             )
 
-        else:
-            answer = (
-                f"{result['reason']} "
-                "Пожалуйста, предоставьте дополнительные данные."
-            )
-
-        # Сохранение истории диалога
-        self.memory.add_turn(question, answer)
-
-        return answer
+        return (
+            f"{result['reason']} "
+            "Пожалуйста, предоставьте дополнительные данные."
+        )
 
 
 if __name__ == "__main__":
+    from pathlib import Path
+
     agent = CoordinatorAgent()
 
-    print("LUMÉA | Проверка взаимодействия агентов")
+    image_path = (
+        Path(__file__).resolve().parent.parent
+        / "tests"
+        / "sample.jpg"
+    )
+
+    print("LUMÉA | Multimodal Coordinator", flush=True)
     print("=" * 50)
 
-    question = "Какой номер кабинета?"
-    ocr = "Кабинет 204. Часы работы: 10:00–16:00"
+    question = "Что изображено на фотографии?"
 
-    print("Запрос:", question)
-    print("Ответ:", agent.process(question, ocr))
+    print("Запрос:", question, flush=True)
+
+    answer = agent.process(
+        question=question,
+        image_path=str(image_path)
+    )
+
+    print("Ответ:", answer)
 
     print("\nОбмен сообщениями:")
     print(json.dumps(
@@ -143,19 +252,26 @@ if __name__ == "__main__":
         indent=2
     ))
 
-    print("\nПамять:")
-    print(agent.memory.get_context())
-
     print("\n" + "=" * 50)
 
-    question = "До скольки он работает?"
+    question = "Какая у него жирность?"
 
-    print("Повторный запрос:", question)
-    print("Ответ:", agent.process(question))
+    print("Повторный запрос:", question, flush=True)
+
+    answer = agent.process(question)
+
+    print("Ответ:", answer)
 
     print("\nОбмен сообщениями:")
     print(json.dumps(
         agent.trace,
+        ensure_ascii=False,
+        indent=2
+    ))
+
+    print("\nПамять сеанса:")
+    print(json.dumps(
+        agent.memory.get_context(),
         ensure_ascii=False,
         indent=2
     ))
