@@ -1,59 +1,77 @@
+
 import json
+from pathlib import Path
+
 import gradio as gr
 
 from agents.coordinator import CoordinatorAgent
 
+BASE_DIR = Path(__file__).resolve().parent
+CSS = (BASE_DIR / "assets" / "styles.css").read_text(
+    encoding="utf-8"
+)
 
-CSS = """
-.gradio-container {
-    max-width: 1000px !important;
-    margin: auto !important;
-}
+WELCOME_MESSAGE = (
+    "Здравствуйте! Я LUMÉA. "
+    "Предоставьте распознанный текст и задайте вопрос. "
+    "Я помогу вам разобраться в полученной информации."
+)
 
-#brand {
-    text-align: center;
-    padding: 28px 16px;
-}
 
-#brand h1 {
-    font-size: 42px;
-    letter-spacing: 8px;
-    color: #7955AA;
-    margin-bottom: 4px;
-}
+def initial_history():
+    return [
+        {
+            "role": "assistant",
+            "content": WELCOME_MESSAGE
+        }
+    ]
 
-#brand p {
-    font-size: 16px;
-    color: #7955AA;
-}
 
-#footer {
-    text-align: center;
-    opacity: 0.8;
-    padding: 16px;
-}
-"""
+def memory_summary(agent):
+    facts = agent.memory.get_context()
+    room = facts.get("room_number")
+    hours = facts.get("working_hours")
+
+    lines = []
+
+    if room:
+        lines.append(f"**Кабинет:** {room}")
+
+    if hours:
+        lines.append(
+            f"**Часы работы:** "
+            f"{hours['from']}–{hours['to']}"
+        )
+
+    return "\n\n".join(lines) or "Нет подтверждённых данных."
 
 
 def respond(question, ocr_text, history, agent):
+    question = (question or "").strip()
+    ocr_text = (ocr_text or "").strip()
+    history = list(history or initial_history())
 
-    if not question.strip():
-        return history, "", ocr_text, "", "", agent
+    if not question:
+        return (
+            history, "", ocr_text,
+            gr.skip(), gr.skip(),
+            gr.skip(), agent
+        )
 
     if agent is None:
         agent = CoordinatorAgent()
-
-    history = list(history or [])
 
     history.append({
         "role": "user",
         "content": question
     })
 
+    failed = False
+
     try:
         answer = agent.process(
             question=question,
-            ocr_text=ocr_text or ""
+            ocr_text=ocr_text
         )
 
     except Exception as error:
@@ -67,27 +85,7 @@ def respond(question, ocr_text, history, agent):
             "Пожалуйста, попробуйте ещё раз."
         )
 
-        history.append({
-            "role": "assistant",
-            "content": answer
-        })
-
-        return (
-            history,
-            question,
-            ocr_text,
-            json.dumps(
-                agent.trace,
-                ensure_ascii=False,
-                indent=2
-            ),
-            json.dumps(
-                agent.memory.get_context(),
-                ensure_ascii=False,
-                indent=2
-            ),
-            agent
-        )
+        failed = True
 
     history.append({
         "role": "assistant",
@@ -106,87 +104,187 @@ def respond(question, ocr_text, history, agent):
         indent=2
     )
 
-    return history, "", "", trace, memory, agent
+    return (
+        history,
+        question if failed else "",
+        ocr_text if failed else "",
+        trace,
+        memory,
+        memory_summary(agent),
+        agent
+    )
 
 
 def reset_session():
-    return [], "", "", "", "", None
+    return (
+        initial_history(),
+        "",
+        "",
+        "[]",
+        "{}",
+        "Нет подтверждённых данных.",
+        None
+    )
 
 
 with gr.Blocks(title="LUMÉA") as demo:
 
     agent_state = gr.State(value=None)
 
-    gr.Markdown(
+    gr.HTML(
         """
-# L U M É A
-*Perception beyond vision*
+        <header class="lumea-header">
+            <div class="brand-identity">
+                <div class="brand-symbol" aria-hidden="true">
+                    <svg viewBox="0 0 48 48">
+                        <path d="M24 4 Q24 24 44 24
+                                 Q24 24 24 44
+                                 Q24 24 4 24
+                                 Q24 24 24 4Z"
+                              fill="currentColor"/>
+                    </svg>
+                </div>
+                <div>
+                    <h1>LUMÉA</h1>
+                    <p>Perception beyond vision</p>
+                </div>
+            </div>
+            <span class="header-caption">
+                Интеллектуальный ассистент
+            </span>
+        </header>
         """,
         elem_id="brand"
     )
 
-    gr.Markdown(
-        """
-## Ваш интеллектуальный помощник
+    with gr.Row(elem_id="workspace"):
 
-Мультиагентный ассистент для людей
-с нарушениями зрения.
-        """
-    )
+        with gr.Column(
+            scale=1,
+            min_width=280,
+            elem_id="sidebar"
+        ):
 
-    ocr_input = gr.Textbox(
-        label="Исходные данные OCR",
-        placeholder=(
-            "Кабинет 204. "
-            "Часы работы: 10:00–16:00"
-        ),
-        lines=3,
-        info=(
-            "Введите распознанный текст. "
-            "Для уточняющего вопроса "
-            "оставьте это поле пустым."
-        )
-    )
+            gr.Markdown(
+                "## Исходные данные",
+                elem_classes=["section-heading"]
+            )
 
-    chatbot = gr.Chatbot(
-        label="Диалог с LUMÉA",
-        height=360
-    )
+            gr.Markdown(
+                "Добавьте текст, полученный в результате "
+                "оптического распознавания.",
+                elem_classes=["muted-text"]
+            )
 
-    with gr.Row():
+            ocr_input = gr.Textbox(
+                label="Распознанный текст (OCR)",
+                placeholder="Введите текст",
+                lines=6,
+                elem_id="ocr-input"
+            )
 
-        question_input = gr.Textbox(
-            label="Ваш вопрос",
-            placeholder="Какой номер кабинета?",
-            scale=5
-        )
+            gr.Markdown(
+                "Для уточняющего вопроса оставьте "
+                "поле пустым.",
+                elem_classes=["muted-text"]
+            )
 
-        send_button = gr.Button(
-            "Отправить",
-            variant="primary",
-            scale=1
-        )
+            with gr.Group(elem_id="memory-card"):
 
-    reset_button = gr.Button(
-        "Начать новый сеанс"
-    )
+                gr.Markdown("### Память сеанса")
+
+                memory_preview = gr.Markdown(
+                    "Нет подтверждённых данных.",
+                    elem_id="memory-preview"
+                )
+
+            reset_button = gr.Button(
+                "Начать новый сеанс",
+                variant="secondary",
+                elem_id="reset-button"
+            )
+
+        with gr.Column(
+            scale=2,
+            min_width=320,
+            elem_id="chat-panel"
+        ):
+
+            gr.HTML(
+                """
+                <div class="assistant-header">
+                    <div class="assistant-avatar"
+                         aria-hidden="true">✦</div>
+                    <div>
+                        <h2>Ваш помощник</h2>
+                        <p>Диалог с LUMÉA</p>
+                    </div>
+                </div>
+                """
+            )
+
+            chatbot = gr.Chatbot(
+                value=initial_history(),
+                label="Диалог с LUMÉA",
+                show_label=False,
+                height=410,
+                elem_id="lumea-chat"
+            )
+
+            with gr.Row(elem_id="question-row"):
+
+                question_input = gr.Textbox(
+                    label="Ваш вопрос",
+                    placeholder="Задайте ваш вопрос",
+                    lines=1,
+                    scale=4,
+                    elem_id="question-input"
+                )
+
+                send_button = gr.Button(
+                    "Отправить",
+                    variant="primary",
+                    scale=1,
+                    elem_id="send-button"
+                )
+
+            gr.Markdown(
+                "LUMÉA использует предоставленные данные "
+                "и не определяет безопасность маршрута.",
+                elem_id="assistant-notice"
+            )
 
     with gr.Accordion(
         "Журнал взаимодействия агентов",
-        open=False
+        open=False,
+        elem_id="agent-journal"
     ):
 
-        trace_output = gr.Code(
-            label="Обмен сообщениями",
-            language="json",
-            interactive=False
-        )
+        with gr.Row():
 
-        memory_output = gr.Code(
-            label="Память сеанса",
-            language="json",
-            interactive=False
-        )
+            trace_output = gr.Code(
+                value="[]",
+                label="Обмен сообщениями",
+                language="json",
+                interactive=False
+            )
+
+            memory_output = gr.Code(
+                value="{}",
+                label="Память сеанса",
+                language="json",
+                interactive=False
+            )
+
+    gr.HTML(
+        """
+        <div class="lumea-footer">
+            <span>LUMÉA</span>
+            <span>Intelligent Multi-Agent Assistant</span>
+        </div>
+        """,
+        elem_id="footer"
+    )
 
     inputs = [
         question_input,
@@ -201,30 +299,28 @@ with gr.Blocks(title="LUMÉA") as demo:
         ocr_input,
         trace_output,
         memory_output,
+        memory_preview,
         agent_state
     ]
 
     send_button.click(
         fn=respond,
         inputs=inputs,
-        outputs=outputs
+        outputs=outputs,
+        show_progress="full"
     )
 
     question_input.submit(
         fn=respond,
         inputs=inputs,
-        outputs=outputs
+        outputs=outputs,
+        show_progress="full"
     )
 
     reset_button.click(
         fn=reset_session,
         inputs=None,
         outputs=outputs
-    )
-
-    gr.Markdown(
-        "LUMÉA · Intelligent Multi-Agent Assistant",
-        elem_id="footer"
     )
 
 
@@ -234,7 +330,8 @@ if __name__ == "__main__":
         theme=gr.themes.Soft(
             primary_hue="violet",
             secondary_hue="purple",
-            neutral_hue="slate"
+            neutral_hue="slate",
+            font=["Arial", "sans-serif"]
         ),
         css=CSS,
         inbrowser=True,
